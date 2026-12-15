@@ -1,0 +1,214 @@
+// =========================================================================
+// 1. LIBRERIAS Y CONFIGURACION DE COMUNICACION (ELECHOUSE V3 <-> ESP32)
+// =========================================================================
+#include <Arduino.h>                 // Nucleo base de funciones Arduino
+#include "VoiceRecognitionV3.h"      // Libreria del modulo de voz Elechouse V3
+
+// Pines de comunicacion por software hacia el modulo de voz (9600 baudios)
+VR myVR(2, 3);                       // D2 = RX Arduino (va al TX del Elechouse), D3 = TX (va al RX)
+uint8_t buf[64];                     // Memoria temporal donde el modulo deposita el comando oido
+
+// =========================================================================
+// 2. PERFILES DE USUARIO Y DICCIONARIO DE COMANDOS (7 POR USUARIO)
+// =========================================================================
+// Mapa de grabaciones entrenadas (train 0 a train 20) repartidas en 3 usuarios:
+uint8_t registros[3][7] = {
+  {0,  1,  2,  3,  4,  5,  6},       // Usuario 1 (0): casillas entrenadas del 0 al 6
+  {7,  8,  9, 10, 11, 12, 13},       // Usuario 2 (1): casillas entrenadas del 7 al 13
+  {14, 15, 16, 17, 18, 19, 20}       // Usuario 3 (2): casillas entrenadas del 14 al 20
+};
+
+int8_t usuarioActual = -1;           // Usuario activo en el reconocedor (-1 = ninguno cargado aun)
+uint8_t usuarioSolicitado = 0;       // Usuario pedido por el ESP32 al presionar Select
+
+// Palabras exactas enviadas al ESP32 por Serial (115200 baudios) segun la posicion 0 a 6:
+const char* const comandos[7] = {
+  "inicial",                         // Posicion 0 (Train 0, 7 o 14): Postura inicial
+  "uno",                             // Posicion 1 (Train 1, 8 o 15): Objetivo Rojo
+  "dos",                             // Posicion 2 (Train 2, 9 o 16): Objetivo Verde
+  "mas",                             // Posicion 3 (Train 3, 10 o 17): Extender camara 5 cm
+  "menos",                           // Posicion 4 (Train 4, 11 o 18): Retraer camara 5 cm
+  "luzon",                           // Posicion 5 (Train 5, 12 o 19): Encender luz auxiliar
+  "luzoff"                           // Posicion 6 (Train 6, 13 o 20): Apagar luz auxiliar
+};
+
+// =========================================================================
+// 3. PROTECCION ANTI-REBOTE, LED DE ESTADO Y BUFFER SERIAL
+// =========================================================================
+const unsigned long TIEMPO_ANTIREBOTE_MS = 650; // Bloquea repeticiones accidentales por 650 ms
+unsigned long ultimoReconocimientoMs = 0;
+int ultimoRegistro = -1;
+
+const byte PIN_LED = LED_BUILTIN;    // LED pin 13: Fijo = Error de carga | Destello = Voz oida
+bool errorCarga = false;
+unsigned long apagarLedMs = 0;
+
+char lineaRecibida[32];              // Buffer para leer mensajes enviados desde el ESP32
+byte indiceLinea = 0;
+bool descartarLinea = false;
+
+// =========================================================================
+// 4. CARGA DE COMANDOS POR USUARIO EN EL MODULO ELECHOUSE V3
+// =========================================================================
+bool cargarUsuario(uint8_t usuario) {
+  if (usuario > 2) return false;                               // Solo existen 3 usuarios (0, 1 y 2)
+  if (usuarioActual == usuario && !errorCarga) return true;    // Si ya esta cargado, no repite
+
+  usuarioActual = -1;
+
+  // Limpia los 7 espacios activos de escucha (NO borra las voces grabadas en memoria)
+  if (myVR.clear() < 0) {
+    errorCarga = true; digitalWrite(PIN_LED, HIGH);
+    return false;
+  }
+
+  // Carga los 7 registros del usuario elegido en el reconocedor activo
+  uint8_t respuestaCarga[20] = {0};
+  int resultadoCarga = myVR.load(registros[usuario], 7, respuestaCarga);
+  if (resultadoCarga < 15 || respuestaCarga[0] != 7) {         // Verifica que cargo los 7 exactos
+    errorCarga = true; digitalWrite(PIN_LED, HIGH);
+    return false;
+  }
+
+  // Verifica uno por uno que los 7 registros esten activos sin error (estado 0x00)
+  for (byte i = 0; i < 7; i++) {
+    if (respuestaCarga[1 + 2 * i] != registros[usuario][i] || respuestaCarga[2 + 2 * i] != 0x00) {
+      errorCarga = true; digitalWrite(PIN_LED, HIGH);
+      return false;
+    }
+  }
+
+  // Confirma directamente con el chip reconocedor
+  uint8_t estadoReconocedor[16] = {0};
+  int resultadoVerificacion = myVR.checkRecognizer(estadoReconocedor);
+  if (resultadoVerificacion < 11 || estadoReconocedor[0] != 7) {
+    errorCarga = true; digitalWrite(PIN_LED, HIGH);
+    return false;
+  }
+
+  usuarioActual = usuario;                                     // Confirma cambio de perfil exitoso
+  ultimoRegistro = -1;
+  ultimoReconocimientoMs = 0;
+  errorCarga = false;
+  digitalWrite(PIN_LED, LOW);                                  // Apaga LED de error
+  return true;
+}
+
+// =========================================================================
+// 5. RECEPCION DE CAMBIO DE USUARIO DESDE EL ESP32
+// =========================================================================
+void procesarLineaESP32(const char* linea) {
+  int nuevoUsuario = -1;
+
+  // Filtra: solo acepta "0", "1", "2" (o "U0", "U1", "U2") e ignora textos de telemetria del ESP32
+  if (linea[0] >= '0' && linea[0] <= '2' && linea[1] == '\0') {
+    nuevoUsuario = linea[0] - '0';
+  } else if (linea[0] == 'U' && linea[1] >= '0' && linea[1] <= '2' && linea[2] == '\0') {
+    nuevoUsuario = linea[1] - '0';
+  }
+
+  if (nuevoUsuario >= 0) {
+    usuarioSolicitado = nuevoUsuario;
+    if (usuarioActual != usuarioSolicitado) {
+      cargarUsuario(usuarioSolicitado);                        // Cambia las 7 voces activas al instante
+    }
+  }
+}
+
+void revisarSeleccionUsuario() {
+  while (Serial.available() > 0) {
+    char caracter = Serial.read();
+    if (caracter == '\r') continue;
+
+    if (caracter == '\n') {                                    // Fin de linea recibida del ESP32
+      if (!descartarLinea) {
+        lineaRecibida[indiceLinea] = '\0';
+        procesarLineaESP32(lineaRecibida);
+      }
+      indiceLinea = 0;
+      descartarLinea = false;
+      continue;
+    }
+
+    if (descartarLinea) continue;
+    if (indiceLinea < sizeof(lineaRecibida) - 1) {
+      lineaRecibida[indiceLinea++] = caracter;
+    } else {
+      indiceLinea = 0;
+      descartarLinea = true;                                   // Descarta mensajes largos del ESP32
+    }
+  }
+}
+
+// =========================================================================
+// 6. INTERPRETACION DE VOZ Y ENVIO AL ESP32
+// =========================================================================
+void enviarComando(uint8_t accion) {
+  if (accion > 6) return;
+  Serial.println(comandos[accion]);                            // Envia palabra limpia al ESP32 (TX0)
+  digitalWrite(PIN_LED, HIGH);                                 // Destello visual de 80 ms
+  apagarLedMs = millis() + 80;
+}
+
+void procesarReconocimiento(uint8_t registro) {
+  if (usuarioActual < 0) return;
+
+  uint8_t registroInicial = usuarioActual * 7;                 // Inicio del bloque (0, 7 o 14)
+  uint8_t registroFinal   = registroInicial + 6;               // Fin del bloque (6, 13 o 20)
+
+  if (registro < registroInicial || registro > registroFinal) return; // Ignora si no es del usuario
+
+  uint8_t accion = registro - registroInicial;                 // Convierte registro (0-20) a accion (0-6)
+
+  unsigned long ahora = millis();
+  if (ultimoRegistro == registro && (ahora - ultimoReconocimientoMs < TIEMPO_ANTIREBOTE_MS)) {
+    return;                                                    // Evita doble disparo accidental
+  }
+
+  ultimoRegistro = registro;
+  ultimoReconocimientoMs = ahora;
+  enviarComando(accion);                                       // Dispara la orden hacia el ESP32
+}
+
+void actualizarLed() {
+  if (errorCarga) { digitalWrite(PIN_LED, HIGH); return; }
+  if (apagarLedMs != 0 && (long)(millis() - apagarLedMs) >= 0) {
+    digitalWrite(PIN_LED, LOW);                                // Apaga destello tras 80 ms
+    apagarLedMs = 0;
+  }
+}
+
+// =========================================================================
+// 7. ARRANQUE (SETUP) Y BUCLE CONTINUO DE ESCUCHA (LOOP)
+// =========================================================================
+void setup() {
+  pinMode(PIN_LED, OUTPUT);
+  digitalWrite(PIN_LED, LOW);
+
+  Serial.begin(115200);                                        // Comunicacion serial con ESP32 (115200)
+  myVR.begin(9600);                                            // Comunicacion con Elechouse V3 (9600)
+  delay(500);
+
+  usuarioSolicitado = 0;                                       // Arranca por defecto con Usuario 1
+  cargarUsuario(usuarioSolicitado);
+}
+
+void loop() {
+  revisarSeleccionUsuario();                                   // 1. Escucha si ESP32 cambio de usuario
+
+  static unsigned long ultimoReintentoMs = 0;
+  if (usuarioActual < 0 && (millis() - ultimoReintentoMs >= 2500)) {
+    ultimoReintentoMs = millis();
+    cargarUsuario(usuarioSolicitado);                          // 2. Reintenta carga si hubo fallo
+  }
+
+  if (usuarioActual >= 0) {
+    int resultado = myVR.recognize(buf, 30);                   // 3. Escucha microfono (ventana 30 ms)
+    if (resultado > 1) {                                       // Si reconocio una palabra valida
+      uint8_t registroReconocido = buf[1];                     // Extrae el numero de casilla (0-20)
+      procesarReconocimiento(registroReconocido);              // Traduce y envia al ESP32
+    }
+  }
+
+  actualizarLed();                                             // 4. Controla destellos del LED
+}

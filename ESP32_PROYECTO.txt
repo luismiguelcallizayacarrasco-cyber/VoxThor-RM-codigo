@@ -1,0 +1,939 @@
+// =========================================================================
+// 1. LIBRERIAS Y MEMORIA NO VOLATIL
+// =========================================================================
+#include <Arduino.h>                 // Nucleo base de funciones Arduino
+#include <Wire.h>                    // Protocolo de comunicacion I2C (SDA/SCL)
+#include <Adafruit_VL53L0X.h>        // Control del sensor laser de distancia
+#include <Adafruit_GFX.h>            // Graficos base para pantalla OLED
+#include <Adafruit_SSD1306.h>        // Controlador especifico OLED 128x64
+#include <Ps3Controller.h>           // Conexion Bluetooth nativa con mando PS3
+#include <esp_arduino_version.h>     // Compatibilidad entre versiones Core ESP32
+#include "soc/gpio_struct.h"         // Acceso directo a registros fisicos (nanosegundos)
+#include <math.h>                    // Funciones matematicas (fabs, round, constrain)
+#include <Preferences.h>             // Memoria Flash permanente (guarda angulo Servo 1)
+
+Preferences memoriaServos;           // Objeto para guardar posicion al apagar
+
+// =========================================================================
+// 2. CONFIGURACION DE HARDWARE Y PINES FISICOS DE LA PCB
+// =========================================================================
+const char* PS3_MAC = "00:00:00:00:00:00"; // MAC Bluetooth del mando PS3
+
+// Motor paso a paso NEMA 17 + Driver DRV8825
+const int PIN_STEP   = 18;           // Envia cada pulso de micropaso al DRV8825
+const int PIN_DIR    = 19;           // Define el sentido de giro del carro
+const int PIN_ENABLE = 23;           // Energiza (LOW) o libera (HIGH) las bobinas
+const int PIN_HOME   = 12;           // Final de carrera fisico (punto cero)
+
+// Servomotores
+const int PIN_SERVO1 = 4;            // Senal PWM Servo 1 (Base giratoria)
+const int PIN_SERVO2 = 2;            // Senal PWM Servo 2 (Codo / elevacion)
+const int PIN_SERVO3 = 15;           // Senal PWM Servo 3 (SG90 cremallera 360°)
+
+// Perifericos y bus I2C
+const int PIN_LUZ    = 13;           // Disparo optoacoplador PC817 (activo en LOW)
+const int PIN_BUZZER = 14;           // Alarma sonora de proximidad y usuario
+const int PIN_SDA    = 21;           // Linea de datos I2C (OLED y Laser)
+const int PIN_SCL    = 22;           // Linea de reloj I2C (OLED y Laser)
+
+// Objetos de sensores y pantalla
+Adafruit_VL53L0X sensorLaser;
+Adafruit_SSD1306 pantalla(128, 64, &Wire, -1); // 128x64 px, sin pin fisico de Reset
+
+// =========================================================================
+// 3. PARAMETROS DEL MOTOR NEMA 17 (EJE LINEAL HORIZONTAL)
+// =========================================================================
+const int MICRO_PASOS = 8;                     // Driver DRV8825 en 1/8 paso (1600 pulsos/vuelta)
+volatile long posicionNema = 0;                // Odometro actual en micropasos (volatile por ISR)
+const long POS_MIN = 0;                        // Limite inferior seguro (HOME)
+const long POS_MAX = 6250L * MICRO_PASOS;      // Limite superior seguro (50,000 micropasos)
+
+const int DIR_HACIA_HOME  = LOW;               // Nivel logico para acercarse al sensor HOME
+const int DIR_ALEJAR_HOME = HIGH;              // Nivel logico para alejarse del sensor HOME
+
+const long POSICION_POST_HOMING_NEMA = 2875L * MICRO_PASOS; // Centro de descanso tras calibrar
+const long POSICION_INICIAL_NEMA     = 1100L * MICRO_PASOS; // Postura de inicio de trabajo
+
+// Velocidades (menor tiempo en microsegundos = mayor velocidad)
+const uint32_t NEMA_INTERVALO_NORMAL_US = 1200; // Velocidad normal con joystick
+const uint32_t NEMA_INTERVALO_LENTO_US  = 2500; // Velocidad lenta (boton R1 y voz)
+const uint32_t NEMA_INTERVALO_INICIO_US = 4500; // Velocidad inicial al arrancar desde cero
+const uint32_t NEMA_RAMPA_MS            = 10;   // Cada 10 ms actualiza aceleracion/frenado
+const uint32_t NEMA_ACELERACION_US      = 100;  // Cuanto acelera por ciclo de rampa
+const uint32_t NEMA_FRENADO_US          = 250;  // Cuanto frena al soltar joystick
+const uint32_t NEMA_TICK_US             = 50;   // Resolucion del timer hardware (50 us)
+const bool NEMA_MANTENER_TORQUE         = true; // Mantiene frenado el carro en reposo
+
+// Variables internas de la interrupcion por hardware
+hw_timer_t* timerNema = nullptr;
+volatile bool nemaTimerActivo     = false;
+volatile bool nemaPulsoAlto       = false;
+volatile int8_t nemaSentido       = 0;
+volatile uint16_t nemaTicksPorPaso = 90;
+volatile uint16_t nemaContadorTicks = 0;
+uint32_t nemaIntervaloActualUs    = NEMA_INTERVALO_INICIO_US;
+uint32_t ultimaRampaNemaMs        = 0;
+volatile bool nemaModoAutomatico  = false;     // True cuando se mueve por comando de voz
+volatile long nemaObjetivoAuto    = 0;         // Meta en micropasos para modo voz
+
+// Calibracion inicial (Homing)
+const unsigned long HOMING_RAPIDO_US = 1000;   // Primera busqueda rapida del sensor HOME
+const unsigned long HOMING_LENTO_US  = 2000;   // Segunda aproximacion lenta de precision
+const unsigned int STEP_PULSE_US     = 10;     // Ancho minimo del pulso electrico STEP
+const long PASOS_RETROCESO           = 100L * MICRO_PASOS;  // Retroceso tras primer toque
+const long MAX_PASOS_HOMING          = 6000L * MICRO_PASOS; // Tope de seguridad si falla sensor
+bool homingCorrecto                  = false;
+bool controlHabilitado               = false;  // Bloquea controles hasta completar Homing
+
+// =========================================================================
+// 4. PARAMETROS DE SERVOMOTORES (1, 2 Y 3) Y OBJETIVOS DE VOZ
+// =========================================================================
+float servo1Pos      = 90.0;                   // Angulo real actual Servo 1 (Base)
+float servo2Pos      = 0.0;                    // Angulo real actual Servo 2 (Codo)
+float servo1Objetivo = 90.0;                   // Meta a alcanzar Servo 1
+float servo2Objetivo = 0.0;                    // Meta a alcanzar Servo 2
+
+const float VEL_SERVO_MAX_NORMAL = 1.20;       // Velocidad max. normal (grados cada 20 ms)
+const float VEL_MINIMA_ARRANQUE  = 0.40;       // Impulso minimo para vencer peso al arrancar
+const unsigned long INTERVALO_SERVO_MS = 20;   // Periodo fijo de 50 Hz (20 ms por pulso)
+
+unsigned long ultimoMovimientoServoMs = 0;
+unsigned long ultimoJoystickServoMs   = 0;
+bool movimientoAutomaticoServos       = false; // True cuando viaja a objetivo por voz
+bool servosEnMovimiento               = false; // Pausa OLED/Laser mientras se mueven servos
+
+const int POSICION_POST_HOMING_SERVO2 = 8;
+const float POSICION_INICIAL_SERVO1   = 90.0;
+const float POSICION_INICIAL_SERVO2   = 130.0;
+
+// Canales PWM nativos por hardware (evitan interferencia con Bluetooth PS3)
+const int CANAL_PWM_SERVO1 = 4;
+const int CANAL_PWM_SERVO2 = 5;
+const int CANAL_PWM_SERVO3 = 6;
+
+// Actuador lineal SG90 360° (Cremallera con limite de 5 cm)
+const int SERVO3_STOP     = 1500;              // Pulso neutro de detencion (1500 us)
+const int SERVO3_EXTENDER = 1700;              // Pulso de avance de cremallera
+const int SERVO3_RETRAER  = 1300;              // Pulso de retroceso de cremallera
+int ultimoPulsoServo3     = SERVO3_STOP;
+volatile bool flechaAdelante = false;
+volatile bool flechaAtras    = false;
+
+const unsigned long TIEMPO_CREMALLERA_5CM_MS = 1800; // Tiempo equivalente a 5 cm seguros
+long tiempoAcumuladoCremalleraMs = 0;          // Cronometro de recorrido actual (0 a 1800 ms)
+unsigned long ultimoCalculoServo3Ms = 0;
+int8_t movimientoAutoServo3 = 0;               // 1: extender auto, -1: retraer auto, 0: stop
+
+// Coordenadas calibradas para comandos de voz
+const float POS_VOZ_INICIAL_S1 = 90.0f;        // Train 0 ("INICIAL")
+const float POS_VOZ_INICIAL_S2 = 0.0f;
+
+const long POS_OBJ_ROJO_NEMA   = 16641L;       // Train 1 ("UNO" -> Objetivo Rojo calibrado)
+const float POS_OBJ_ROJO_S1    = 177.73f;
+const float POS_OBJ_ROJO_S2    = 19.27f;
+
+const long POS_OBJ_VERDE_NEMA  = 3800L * MICRO_PASOS; // Train 2 ("DOS" -> Objetivo Verde)
+const float POS_OBJ_VERDE_S1   = 115.0f;
+const float POS_OBJ_VERDE_S2   = 55.0f;
+
+// =========================================================================
+// 5. VARIABLES DE MANDO PS3, SENSORES Y PERIFERICOS
+// =========================================================================
+volatile int rightX = 0, rightY = 0, leftY = 0;
+volatile bool botonR1 = false, botonSelect = false, botonTriangulo = false;
+const int DEADZONE = 15;                       // Zona muerta del joystick para evitar deriva
+
+int usuarioActual      = 0;                    // Perfil activo (0, 1 o 2 -> Usuarios 1, 2, 3)
+bool selectAnterior    = false;
+bool trianguloAnterior = false;
+bool luzEncendida      = false;
+
+// Pantalla OLED
+const uint8_t OLED_DIRECCION = 0x3C;           // Direccion I2C de la pantalla
+bool pantallaOK              = false;
+bool pantallaPendiente       = true;
+const unsigned long INTERVALO_OLED_MS = 500;   // Refresco cada 500 ms para no frenar servos
+unsigned long ultimaOLEDMs   = 0;
+String ultimoComandoVoz      = "Ninguno";
+
+// Sensor Laser VL53L0X
+bool sensorLaserOK           = false;
+uint16_t distanciaMM         = 0;
+float distanciaCM            = 0.0;
+bool distanciaValida         = false;
+const float FACTOR_CALIBRACION  = 0.85;        // Correccion de pendiente (8.5 cm real / 10 cm)
+const float OFFSET_DISTANCIA_CM = 0.0;
+const float DISTANCIA_ALARMA_CM = 10.0;        // Umbral de alarma sonora (<= 10 cm)
+bool alarmaLaser             = false;
+const unsigned long INTERVALO_LASER_MS = 120;
+unsigned long ultimaLecturaLaserMs = 0;
+
+// Buzzer y Monitor Serial
+bool estadoBuzzer = false;
+const unsigned long INTERVALO_BUZZER_MS = 150;
+unsigned long ultimoCambioBuzzerMs = 0;
+int fasesAvisoRestantes = 0;
+bool estadoAvisoBuzzer = false;
+unsigned long proximoCambioAvisoMs = 0;
+const unsigned long DURACION_PITIDO_MS = 75;
+const unsigned long PAUSA_PITIDO_MS    = 75;
+const unsigned long INTERVALO_MONITOR_MS = 1000;
+unsigned long ultimoMonitorMs = 0;
+// =========================================================================
+// 6. FUNCIONES DE HARDWARE BASE Y PULSOS PWM
+// =========================================================================
+void habilitarNema() { digitalWrite(PIN_ENABLE, LOW); }   // Energiza driver DRV8825
+void deshabilitarNema() { digitalWrite(PIN_ENABLE, HIGH); } // Libera bobinas NEMA 17
+bool finalCarreraActivo() { return digitalRead(PIN_HOME) == HIGH; } // Lee sensor HOME
+
+void escribirServoSuave(int canalPWM, float angulo) {
+  angulo = constrain(angulo, 0.0f, 180.0f);               // Protege rango 0° a 180°
+  float pulsoMin = 500.0f;                                // Pulso minimo estandar (0°)
+  float pulsoMax = 2500.0f;                               // Pulso maximo estandar (180°)
+
+  if (canalPWM == CANAL_PWM_SERVO2) {                     // Proteccion mecanica Servo 2 (Codo)
+    pulsoMin = 650.0f;                                    // Evita forzar tope inferior bajo
+    pulsoMax = 2400.0f;                                   // Evita forzar tope superior
+  }
+
+  float pulsoUs = pulsoMin + (angulo / 180.0f) * (pulsoMax - pulsoMin); // Convierte grados a us
+  uint32_t duty = (uint32_t)round((pulsoUs / 20000.0f) * 65535.0f);     // Escala a 16 bits (50 Hz)
+  ledcWrite(canalPWM, duty);                              // Envia senal PWM por hardware
+}
+
+void escribirPulsoServo3(int pulsoUs) {
+  uint32_t duty = (uint32_t)round(((float)pulsoUs / 20000.0f) * 65535.0f); // Duty 16 bits SG90
+  ledcWrite(CANAL_PWM_SERVO3, duty);                      // Mueve o detiene cremallera
+}
+
+void generarPaso(unsigned long intervaloUs) {
+  digitalWrite(PIN_STEP, HIGH);                           // Flanco de subida (da 1 micropaso)
+  delayMicroseconds(STEP_PULSE_US);                       // Mantiene pulso 10 us
+  digitalWrite(PIN_STEP, LOW);                            // Flanco de bajada
+  delayMicroseconds(intervaloUs);                         // Espera segun velocidad deseada
+}
+
+// =========================================================================
+// 7. CONTROL DEL NEMA 17 (INTERRUPCION HARDWARE, HOMING Y JOYSTICK)
+// =========================================================================
+void IRAM_ATTR interrupcionNema() {
+  if (nemaPulsoAlto) {                                    // Si el pin STEP estaba en HIGH
+    GPIO.out_w1tc = (1UL << PIN_STEP);                    // Lo apaga en nanosegundos (registro directo)
+    nemaPulsoAlto = false;
+    return;
+  }
+  if (!nemaTimerActivo) { nemaContadorTicks = 0; return; } // Si esta detenido, reinicia contador
+
+  nemaContadorTicks++;
+  if (nemaContadorTicks < nemaTicksPorPaso) return;       // Espera hasta cumplir el intervalo
+  nemaContadorTicks = 0;
+
+  bool homeActivo = (GPIO.in & (1UL << PIN_HOME)) != 0;   // Lee sensor HOME directamente
+
+  if (nemaSentido < 0) {                                  // Si avanza hacia HOME (izquierda)
+    if (homeActivo || posicionNema <= POS_MIN) {          // Seguridad: freno al tocar HOME o 0
+      if (homeActivo) posicionNema = 0;
+      nemaTimerActivo = false;
+      nemaModoAutomatico = false;
+      return;
+    }
+    if (nemaModoAutomatico && posicionNema <= nemaObjetivoAuto) { // Freno en meta por voz
+      nemaTimerActivo = false;
+      nemaModoAutomatico = false;
+      return;
+    }
+  } else if (nemaSentido > 0) {                           // Si se aleja de HOME (derecha)
+    if (posicionNema >= POS_MAX) {                        // Seguridad: freno en limite 50,000
+      nemaTimerActivo = false;
+      nemaModoAutomatico = false;
+      return;
+    }
+    if (nemaModoAutomatico && posicionNema >= nemaObjetivoAuto) { // Freno en meta por voz
+      nemaTimerActivo = false;
+      nemaModoAutomatico = false;
+      return;
+    }
+  } else {
+    nemaTimerActivo = false;
+    nemaModoAutomatico = false;
+    return;
+  }
+
+  GPIO.out_w1ts = (1UL << PIN_STEP);                      // Enciende pin STEP (genera micropaso)
+  nemaPulsoAlto = true;
+  if (nemaSentido > 0) posicionNema++; else posicionNema--; // Actualiza odometro en tiempo real
+}
+
+void iniciarTemporizadorNema() {
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  timerNema = timerBegin(1000000);                        // Timer hardware a 1 MHz (Core 3.x)
+  if (timerNema != nullptr) {
+    timerAttachInterrupt(timerNema, &interrupcionNema);
+    timerAlarm(timerNema, NEMA_TICK_US, true, 0);         // Alarma cada 50 us
+  }
+#else
+  timerNema = timerBegin(3, 80, true);                    // Timer 3 con prescaler 80 = 1 MHz (Core 2.x)
+  if (timerNema != nullptr) {
+    timerAttachInterrupt(timerNema, &interrupcionNema, true);
+    timerAlarmWrite(timerNema, NEMA_TICK_US, true);       // Alarma cada 50 us
+    timerAlarmEnable(timerNema);
+  }
+#endif
+}
+
+void establecerIntervaloNema(uint32_t intervaloUs) {
+  uint32_t ticks = (intervaloUs + NEMA_TICK_US / 2) / NEMA_TICK_US; // Convierte us a ticks de 50 us
+  nemaTicksPorPaso = (uint16_t)constrain(ticks, 3UL, 60000UL);
+}
+
+void reiniciarControlNemaJoystick() {
+  nemaTimerActivo = false;
+  nemaModoAutomatico = false;
+  delayMicroseconds(NEMA_TICK_US * 3);
+  digitalWrite(PIN_STEP, LOW);
+  nemaPulsoAlto = false;
+  nemaContadorTicks = 0;
+  nemaSentido = 0;
+  nemaIntervaloActualUs = NEMA_INTERVALO_INICIO_US;       // Prepara arranque suave
+  establecerIntervaloNema(nemaIntervaloActualUs);
+  ultimaRampaNemaMs = millis();
+  if (!NEMA_MANTENER_TORQUE) deshabilitarNema();
+}
+
+void detenerActuadorLineal() {
+  movimientoAutoServo3 = 0;
+  if (ultimoPulsoServo3 != SERVO3_STOP) {
+    escribirPulsoServo3(SERVO3_STOP);                     // Envia pulso neutro 1500 us
+    ultimoPulsoServo3 = SERVO3_STOP;
+  }
+}
+
+void moverNemaAPasos(long pasosObjetivo) {
+  detenerActuadorLineal();
+  reiniciarControlNemaJoystick();
+  pasosObjetivo = constrain(pasosObjetivo, POS_MIN, POS_MAX);
+  long diferencia = pasosObjetivo - posicionNema;
+  if (diferencia == 0) return;
+
+  int8_t sentido = (diferencia > 0) ? 1 : -1;
+  nemaObjetivoAuto = pasosObjetivo;                       // Fija meta para modo voz
+  nemaModoAutomatico = true;                              // Activa movimiento no bloqueante
+  nemaIntervaloActualUs = NEMA_INTERVALO_LENTO_US;        // Velocidad lenta sincronizada con servos
+  establecerIntervaloNema(nemaIntervaloActualUs);
+
+  digitalWrite(PIN_DIR, sentido > 0 ? DIR_ALEJAR_HOME : DIR_HACIA_HOME);
+  habilitarNema();
+  delayMicroseconds(150);
+  nemaSentido = sentido;
+  nemaContadorTicks = 0;
+  nemaTimerActivo = true;                                 // Arranca desplazamiento en segundo plano
+}
+
+void ejecutarPostHoming() {
+  moverNemaAPasos(POSICION_POST_HOMING_NEMA);             // Traslada carro al centro (23,000 pasos)
+  nemaIntervaloActualUs = 1100;                           // Duplica velocidad solo para este traslado
+  establecerIntervaloNema(nemaIntervaloActualUs);
+  while (nemaModoAutomatico) { delay(10); }               // Espera a llegar al centro antes de habilitar
+  escribirServoSuave(CANAL_PWM_SERVO2, servo2Pos);
+}
+
+bool realizarHoming() {
+  controlHabilitado = false;                              // Bloquea control manual durante calibracion
+  detenerActuadorLineal();
+  reiniciarControlNemaJoystick();
+  habilitarNema();
+
+  if (finalCarreraActivo()) {                             // Si ya estaba presionado HOME, retrocede
+    digitalWrite(PIN_DIR, DIR_ALEJAR_HOME);
+    delayMicroseconds(100);
+    long pasosLib = 0;
+    while (finalCarreraActivo() && pasosLib < MAX_PASOS_HOMING) {
+      generarPaso(HOMING_LENTO_US);
+      pasosLib++;
+    }
+    if (finalCarreraActivo()) { deshabilitarNema(); return false; }
+    delay(200);
+  }
+
+  digitalWrite(PIN_DIR, DIR_HACIA_HOME);                  // 1ra aproximacion rapida hacia HOME
+  delayMicroseconds(100);
+  long pasosBusq = 0;
+  while (!finalCarreraActivo() && pasosBusq < MAX_PASOS_HOMING) {
+    generarPaso(HOMING_RAPIDO_US);
+    pasosBusq++;
+  }
+  if (!finalCarreraActivo()) { deshabilitarNema(); return false; }
+  delay(200);
+
+  digitalWrite(PIN_DIR, DIR_ALEJAR_HOME);                 // Retroceso corto para precision
+  delayMicroseconds(100);
+  for (long i = 0; i < PASOS_RETROCESO; i++) generarPaso(HOMING_LENTO_US);
+  delay(200);
+
+  digitalWrite(PIN_DIR, DIR_HACIA_HOME);                  // 2da aproximacion lenta (fija cero exacto)
+  delayMicroseconds(100);
+  pasosBusq = 0;
+  while (!finalCarreraActivo() && pasosBusq < MAX_PASOS_HOMING) {
+    generarPaso(HOMING_LENTO_US);
+    pasosBusq++;
+  }
+  if (!finalCarreraActivo()) { deshabilitarNema(); return false; }
+
+  posicionNema = 0;                                       // Establece punto cero oficial
+  if (!NEMA_MANTENER_TORQUE) deshabilitarNema();
+  return true;
+}
+
+void actualizarNemaJoystick() {
+  if (nemaModoAutomatico) return;                         // No interfiere si esta en rutina de voz
+  if (!controlHabilitado || !homingCorrecto || !Ps3.isConnected() || timerNema == nullptr) {
+    if (nemaSentido != 0 || nemaTimerActivo) reiniciarControlNemaJoystick();
+    return;
+  }
+
+  int valorJoystick = leftY;                              // Lee palanca izquierda eje Y
+  int8_t dirSolicitada = 0;
+  if (valorJoystick < -DEADZONE) dirSolicitada = 1;       // Arriba -> alejar de HOME
+  else if (valorJoystick > DEADZONE) dirSolicitada = -1;  // Abajo -> acercar a HOME
+
+  if (finalCarreraActivo()) {
+    posicionNema = 0;
+    if (dirSolicitada < 0) dirSolicitada = 0;
+  }
+  if (dirSolicitada > 0 && posicionNema >= POS_MAX) dirSolicitada = 0;
+  if (dirSolicitada < 0 && posicionNema <= POS_MIN) dirSolicitada = 0;
+
+  if (nemaSentido == 0) {                                 // Arranque desde reposo
+    if (dirSolicitada == 0) return;
+    nemaTimerActivo = false;
+    nemaIntervaloActualUs = NEMA_INTERVALO_INICIO_US;
+    establecerIntervaloNema(nemaIntervaloActualUs);
+    digitalWrite(PIN_DIR, dirSolicitada > 0 ? DIR_ALEJAR_HOME : DIR_HACIA_HOME);
+    habilitarNema();
+    delayMicroseconds(150);
+    nemaSentido = dirSolicitada;
+    nemaContadorTicks = 0;
+    ultimaRampaNemaMs = millis();
+    nemaTimerActivo = true;
+    return;
+  }
+
+  if (!nemaTimerActivo) { reiniciarControlNemaJoystick(); return; }
+
+  uint32_t ahora = millis();
+  if (ahora - ultimaRampaNemaMs < NEMA_RAMPA_MS) return;  // Actualiza rampa cada 10 ms
+  ultimaRampaNemaMs = ahora;
+
+  uint32_t objetivoUs = botonR1 ? NEMA_INTERVALO_LENTO_US : NEMA_INTERVALO_NORMAL_US; // R1 = lento
+
+  if (dirSolicitada == nemaSentido) {                     // Acelera o desacelera suavemente
+    if (nemaIntervaloActualUs > objetivoUs) {
+      nemaIntervaloActualUs -= min(nemaIntervaloActualUs - objetivoUs, NEMA_ACELERACION_US);
+    } else if (nemaIntervaloActualUs < objetivoUs) {
+      nemaIntervaloActualUs += min(objetivoUs - nemaIntervaloActualUs, NEMA_FRENADO_US);
+    }
+  } else {                                                // Frenado progresivo al soltar palanca
+    nemaIntervaloActualUs += NEMA_FRENADO_US;
+    if (nemaIntervaloActualUs >= NEMA_INTERVALO_INICIO_US) {
+      reiniciarControlNemaJoystick();
+      return;
+    }
+  }
+  establecerIntervaloNema(nemaIntervaloActualUs);
+}
+
+// =========================================================================
+// 8. CONTROL DE SERVOMOTORES (1, 2 Y CREMALLERA 3)
+// =========================================================================
+void actualizarActuadorLineal() {
+  unsigned long ahora = millis();
+  unsigned long dt = ahora - ultimoCalculoServo3Ms;
+  ultimoCalculoServo3Ms = ahora;
+  if (dt > 100) dt = 20;
+
+  if (ultimoPulsoServo3 == SERVO3_EXTENDER) tiempoAcumuladoCremalleraMs += dt; // Suma tiempo avance
+  else if (ultimoPulsoServo3 == SERVO3_RETRAER) tiempoAcumuladoCremalleraMs -= dt; // Resta retroceso
+
+  int pulsoObjetivo = SERVO3_STOP;
+
+  if (controlHabilitado) {
+    // Control manual con cruceta PS3 (Arriba = extender, Abajo = retraer)
+    if (Ps3.isConnected() && (flechaAdelante || flechaAtras)) {
+      movimientoAutoServo3 = 0;
+      if (flechaAdelante && !flechaAtras) {
+        if (tiempoAcumuladoCremalleraMs < (long)TIEMPO_CREMALLERA_5CM_MS) pulsoObjetivo = SERVO3_EXTENDER;
+        else { tiempoAcumuladoCremalleraMs = TIEMPO_CREMALLERA_5CM_MS; pulsoObjetivo = SERVO3_STOP; } // Tope 5 cm
+      } else if (flechaAtras && !flechaAdelante) {
+        if (tiempoAcumuladoCremalleraMs > 0) pulsoObjetivo = SERVO3_RETRAER;
+        else { tiempoAcumuladoCremalleraMs = 0; pulsoObjetivo = SERVO3_STOP; } // Tope 0 cm
+      }
+    }
+    // Control automatico por voz ("MAS" -> 5 cm / "MENOS" -> 0 cm)
+    else if (movimientoAutoServo3 == 1) {
+      if (tiempoAcumuladoCremalleraMs < (long)TIEMPO_CREMALLERA_5CM_MS) pulsoObjetivo = SERVO3_EXTENDER;
+      else { tiempoAcumuladoCremalleraMs = TIEMPO_CREMALLERA_5CM_MS; movimientoAutoServo3 = 0; }
+    } else if (movimientoAutoServo3 == -1) {
+      if (tiempoAcumuladoCremalleraMs > 0) pulsoObjetivo = SERVO3_RETRAER;
+      else { tiempoAcumuladoCremalleraMs = 0; movimientoAutoServo3 = 0; }
+    }
+  }
+
+  if (pulsoObjetivo != ultimoPulsoServo3) {
+    escribirPulsoServo3(pulsoObjetivo);
+    ultimoPulsoServo3 = pulsoObjetivo;
+  }
+}
+
+void actualizarObjetivosServosJoystick() {
+  static float xFiltrado = 0.0f, yFiltrado = 0.0f;
+  static float rampaArranqueX = 0.0f;
+
+  if (!Ps3.isConnected() || movimientoAutomaticoServos) return;
+
+  unsigned long ahora = millis();
+  if (ahora - ultimoJoystickServoMs < INTERVALO_SERVO_MS) return; // Ejecuta cada 20 ms
+  ultimoJoystickServoMs = ahora;
+
+  float pesoFiltro = botonR1 ? 0.88f : 0.75f;             // Filtro exponencial anti-temblor
+  xFiltrado = (xFiltrado * pesoFiltro) + ((float)rightX * (1.0f - pesoFiltro));
+  yFiltrado = (yFiltrado * pesoFiltro) + ((float)rightY * (1.0f - pesoFiltro));
+
+  // SERVO 1 (BASE GIRATORIA) - Eje X palanca derecha
+  if (fabs(xFiltrado) > DEADZONE) {
+    float factorX = constrain((fabs(xFiltrado) - DEADZONE) / (128.0f - DEADZONE), 0.0f, 1.0f);
+    float dirX = (xFiltrado < 0) ? 1.0f : -1.0f;
+    if (rampaArranqueX < 1.0f) rampaArranqueX = min(1.0f, rampaArranqueX + 0.25f); // Despegue suave
+
+    if (botonR1) {                                        // Modo lento (4.00 us = 0.360°)
+      float pasoLentoX = (0.270f + (0.090f * factorX)) * rampaArranqueX;
+      servo1Objetivo = constrain(servo1Objetivo + (dirX * pasoLentoX), 0.0f, 180.0f);
+    } else {                                              // Modo normal
+      float pasoX = (VEL_MINIMA_ARRANQUE + (VEL_SERVO_MAX_NORMAL - VEL_MINIMA_ARRANQUE) * factorX) * rampaArranqueX;
+      servo1Objetivo = constrain(servo1Objetivo + (dirX * pasoX), 0.0f, 180.0f);
+    }
+  } else if (abs(rightX) <= 12) {
+    xFiltrado = 0.0f; rampaArranqueX = 0.0f; servo1Objetivo = servo1Pos;
+  }
+
+  // SERVO 2 (CODO / ELEVACION) - Eje Y palanca derecha
+  if (fabs(yFiltrado) > DEADZONE) {
+    float factorY = constrain((fabs(yFiltrado) - DEADZONE) / (128.0f - DEADZONE), 0.0f, 1.0f);
+    float dirY = (yFiltrado < 0) ? 1.0f : -1.0f;
+
+    if (botonR1) {                                        // Modo lento calibrado
+      if (dirY > 0) {                                     // Subida (9.8/10)
+        float pasoSubida = 0.24f + (0.08f * factorY);
+        servo2Objetivo = constrain(servo2Objetivo + pasoSubida, 0.0f, 180.0f);
+      } else {                                            // Bajada con rampa gravitacional < 85°
+        float factorPeso = constrain((85.0f - servo2Pos) / 50.0f, 0.0f, 1.0f);
+        float pasoBajada = 0.20f + (0.06f * factorPeso) + (0.06f * factorY);
+        servo2Objetivo = constrain(servo2Objetivo - pasoBajada, 0.0f, 180.0f);
+      }
+    } else {                                              // Modo normal con refuerzo bajo 40°
+      float extraGravedad = (servo2Pos < 40.0f) ? (0.15f * (40.0f - servo2Pos) / 40.0f) : 0.0f;
+      float velMinCodo = min(VEL_SERVO_MAX_NORMAL, VEL_MINIMA_ARRANQUE + extraGravedad);
+      float pasoY = velMinCodo + (VEL_SERVO_MAX_NORMAL - velMinCodo) * factorY;
+      servo2Objetivo = constrain(servo2Objetivo + (dirY * pasoY), 0.0f, 180.0f);
+    }
+  } else if (abs(rightY) <= 8) {
+    yFiltrado = 0.0f; servo2Objetivo = servo2Pos;
+  }
+}
+
+void actualizarMovimientoServos() {
+  static float ultimoServo1Enviado = servo1Pos;
+  static float ultimoServo2Enviado = -1.0f;
+  static bool servo1Conectado = false;
+  static bool faseImpulso = false;
+  static bool s1PendienteGuardar = false;
+
+  unsigned long ahora = millis();
+  if (ahora - ultimoMovimientoServoMs < INTERVALO_SERVO_MS) return;
+  ultimoMovimientoServoMs = ahora;
+
+  if (movimientoAutomaticoServos) {                       // Avance lineal lento para comandos de voz
+    float pasoAuto = 0.35f;
+    servo1Pos += constrain(servo1Objetivo - servo1Pos, -pasoAuto, pasoAuto);
+    servo2Pos += constrain(servo2Objetivo - servo2Pos, -pasoAuto, pasoAuto);
+    if (fabs(servo1Objetivo - servo1Pos) < 0.1f && fabs(servo2Objetivo - servo2Pos) < 0.1f) {
+      servo1Pos = servo1Objetivo; servo2Pos = servo2Objetivo;
+      movimientoAutomaticoServos = false;
+    }
+  } else {
+    servo1Pos = servo1Objetivo;
+    servo2Pos = servo2Objetivo;
+  }
+
+  servosEnMovimiento = (abs(rightX) > DEADZONE || abs(rightY) > DEADZONE || movimientoAutomaticoServos);
+  faseImpulso = !faseImpulso;
+
+  // Micro-impulso direccional (Dithering) en Servo 2 para vencer banda muerta en modo lento
+  float ditherY = 0.0f;
+  if (botonR1 && abs(rightY) > DEADZONE) {
+    if (rightY < 0) ditherY = faseImpulso ? 0.24f : -0.16f;
+    else {
+      float factorPeso = constrain((85.0f - servo2Pos) / 50.0f, 0.0f, 1.0f);
+      ditherY = faseImpulso ? -(0.25f + 0.06f * factorPeso) : (0.15f + 0.05f * factorPeso);
+    }
+  }
+
+  float envioS1 = constrain(servo1Pos, 0.0f, 180.0f);
+  float envioS2 = constrain(servo2Pos + ditherY, 0.0f, 180.0f);
+  float umbralEnvio = botonR1 ? 0.01f : 0.05f;
+
+  if (fabs(envioS1 - ultimoServo1Enviado) >= umbralEnvio) {
+    if (!servo1Conectado) { ledcAttachPin(PIN_SERVO1, CANAL_PWM_SERVO1); servo1Conectado = true; } // Conecta al mover
+    escribirServoSuave(CANAL_PWM_SERVO1, envioS1);
+    ultimoServo1Enviado = envioS1;
+    s1PendienteGuardar = true;
+  } else if (s1PendienteGuardar && !servosEnMovimiento) {
+    memoriaServos.putFloat("s1", servo1Pos);              // Guarda angulo en Flash al detenerse
+    s1PendienteGuardar = false;
+  }
+
+  if (fabs(envioS2 - ultimoServo2Enviado) >= umbralEnvio) {
+    escribirServoSuave(CANAL_PWM_SERVO2, envioS2);
+    ultimoServo2Enviado = envioS2;
+  }
+}
+// =========================================================================
+// 9. SENSOR LASER VL53L0X, BUZZER Y PANTALLA OLED
+// =========================================================================
+float corregirDistancia(float distanciaOriginalCM) {
+  float resultado = (distanciaOriginalCM * FACTOR_CALIBRACION) + OFFSET_DISTANCIA_CM; // Corrige pendiente
+  return max(0.0f, resultado);                                 // Evita valores negativos
+}
+
+void actualizarSensorLaser() {
+  if (!sensorLaserOK) { distanciaValida = false; alarmaLaser = false; return; }
+  if (servosEnMovimiento) return;                              // Pausa I2C al mover servos para suavidad
+
+  unsigned long ahora = millis();
+  if (ahora - ultimaLecturaLaserMs < INTERVALO_LASER_MS) return; // Lee cada 120 ms
+
+  if (!sensorLaser.isRangeComplete()) {                        // Si no ha terminado medicion
+    if (ahora - ultimaLecturaLaserMs > 600) {                  // Si lleva > 600 ms trabado
+      sensorLaser.startRangeContinuous(100);                   // Reinicia lectura continua
+      ultimaLecturaLaserMs = ahora;
+    }
+    return;
+  }
+
+  ultimaLecturaLaserMs = ahora;
+  uint16_t lecturaMM = sensorLaser.readRange();                // Obtiene distancia en milimetros
+  distanciaValida = (lecturaMM > 0 && lecturaMM < 8000);       // Valida rango efectivo (< 8 metros)
+
+  if (distanciaValida) {
+    distanciaMM = lecturaMM;
+    distanciaCM = corregirDistancia(distanciaMM / 10.0f);      // Convierte a cm calibrados
+    alarmaLaser = (distanciaCM <= DISTANCIA_ALARMA_CM);        // Activa alarma si <= 10.0 cm
+  } else {
+    alarmaLaser = false;
+  }
+}
+
+void actualizarBuzzer() {
+  unsigned long ahora = millis();
+
+  if (fasesAvisoRestantes > 0) {                               // Pitidos cortos al cambiar de usuario
+    if ((long)(ahora - proximoCambioAvisoMs) >= 0) {
+      estadoAvisoBuzzer = !estadoAvisoBuzzer;
+      digitalWrite(PIN_BUZZER, estadoAvisoBuzzer ? HIGH : LOW);
+      fasesAvisoRestantes--;
+      proximoCambioAvisoMs = ahora + (estadoAvisoBuzzer ? DURACION_PITIDO_MS : PAUSA_PITIDO_MS);
+    }
+    return;
+  }
+
+  if (!alarmaLaser) {                                          // Si no hay obstaculo cerca, apaga
+    estadoBuzzer = false;
+    digitalWrite(PIN_BUZZER, LOW);
+    return;
+  }
+
+  if (ahora - ultimoCambioBuzzerMs >= INTERVALO_BUZZER_MS) {   // Pitido intermitente de alarma (150 ms)
+    ultimoCambioBuzzerMs = ahora;
+    estadoBuzzer = !estadoBuzzer;
+    digitalWrite(PIN_BUZZER, estadoBuzzer ? HIGH : LOW);
+  }
+}
+
+void registrarComandoVoz(String nombre) {
+  nombre.trim();
+  if (nombre.length() == 0) return;
+  ultimoComandoVoz = nombre;                                   // Guarda texto para mostrar en OLED
+  pantallaPendiente = true;                                    // Fuerza actualizacion inmediata
+}
+
+void actualizarPantallaOLED() {
+  if (!pantallaOK || servosEnMovimiento) return;               // No dibuja mientras se mueven servos
+
+  unsigned long ahora = millis();
+  if (!pantallaPendiente && ahora - ultimaOLEDMs < INTERVALO_OLED_MS) return; // Refresco cada 500 ms
+  ultimaOLEDMs = ahora;
+
+  pantalla.clearDisplay();
+  pantalla.setTextColor(SSD1306_WHITE);
+
+  // Encabezado: Usuario activo (1, 2 o 3)
+  pantalla.setTextSize(2);
+  pantalla.setCursor(5, 1);
+  pantalla.print("Usuario ");
+  pantalla.println(usuarioActual + 1);
+  pantalla.drawLine(0, 20, 127, 20, SSD1306_WHITE);
+
+  // Centro: Distancia medida por el laser VL53L0X
+  pantalla.setTextSize(1);
+  pantalla.setCursor(2, 25);
+  pantalla.print("Distancia: ");
+  if (sensorLaserOK && distanciaValida) {
+    pantalla.print(distanciaCM, 1);
+    pantalla.print(" cm");
+  } else {
+    pantalla.print("-- cm");
+  }
+  pantalla.drawLine(0, 38, 127, 38, SSD1306_WHITE);
+
+  // Pie: Ultimo comando ejecutado (voz o boton)
+  pantalla.setTextSize(1);
+  pantalla.setCursor(2, 42);
+  pantalla.println("COMANDO DE VOZ:");
+  pantalla.setCursor(2, 54);
+  pantalla.println(ultimoComandoVoz.substring(0, 20));         // Limita a 20 caracteres por fila
+
+  pantalla.display();
+  pantallaPendiente = false;
+}
+
+// =========================================================================
+// 10. CONTROL PS3, LUCES AUXILIARES Y COMANDOS DE VOZ (ATMEGA328P)
+// =========================================================================
+void notify() {
+  rightX = Ps3.data.analog.stick.rx;                           // Palanca derecha X (Servo 1)
+  rightY = Ps3.data.analog.stick.ry;                           // Palanca derecha Y (Servo 2)
+  leftY  = Ps3.data.analog.stick.ly;                           // Palanca izquierda Y (NEMA 17)
+  botonR1        = Ps3.data.button.r1;                         // Boton R1 (Modo lento/precision)
+  botonSelect    = Ps3.data.button.select;                     // Boton Select (Cambio de usuario)
+  botonTriangulo = Ps3.data.button.triangle;                   // Boton Triangulo (Luz ON/OFF)
+  flechaAdelante = Ps3.data.button.up;                         // Cruceta Arriba (Extender cremallera)
+  flechaAtras    = Ps3.data.button.down;                       // Cruceta Abajo (Retraer cremallera)
+}
+
+void onConnect() {
+  rightX = rightY = leftY = 0;                                 // Reinicia ejes al conectar mando
+  botonR1 = botonSelect = botonTriangulo = false;
+  flechaAdelante = flechaAtras = false;
+  selectAnterior = trianguloAnterior = false;
+  Serial.println("CONTROL PS3 CONECTADO");
+}
+
+void iniciarSonidoCambioUsuario() {
+  fasesAvisoRestantes = 4;                                     // 2 pitidos cortos de confirmacion
+  estadoAvisoBuzzer = false;
+  proximoCambioAvisoMs = millis();
+}
+
+void actualizarUsuarioSelect() {
+  if (!Ps3.isConnected()) { selectAnterior = false; return; }
+  if (botonSelect && !selectAnterior) {                        // Detecta pulsacion unica de Select
+    usuarioActual = (usuarioActual + 1) % 3;                   // Cicla entre 0, 1 y 2
+    Serial.println(usuarioActual);                             // Envia perfil al ATmega328P por Serial
+    iniciarSonidoCambioUsuario();
+    pantallaPendiente = true;
+  }
+  selectAnterior = botonSelect;
+}
+
+void encenderLuz() {
+  luzEncendida = true;
+  digitalWrite(PIN_LUZ, LOW);                                  // Logica invertida: LOW dispara optoacoplador
+}
+
+void apagarLuz() {
+  luzEncendida = false;
+  digitalWrite(PIN_LUZ, HIGH);                                 // HIGH corta corriente del optoacoplador
+}
+
+void actualizarLuzJoystick() {
+  if (!Ps3.isConnected()) { trianguloAnterior = false; return; }
+  if (botonTriangulo && !trianguloAnterior) {                  // Detecta pulsacion unica de Triangulo
+    if (luzEncendida) { apagarLuz(); registrarComandoVoz("Luz OFF"); }
+    else { encenderLuz(); registrarComandoVoz("Luz ON"); }
+  }
+  trianguloAnterior = botonTriangulo;
+}
+
+void procesarComandosSeriales() {
+  if (Serial.available() <= 0) return;                         // Espera ordenes desde ATmega328P
+  String comando = Serial.readStringUntil('\n');
+  comando.trim();
+  comando.toLowerCase();
+  if (comando.length() == 0) return;
+
+  // Train 0 ("INICIAL"): Lleva todas las articulaciones a postura inicial
+  if (comando == "inicial" || comando == "posicion_1") {
+    registrarComandoVoz("INICIAL");
+    detenerActuadorLineal();
+    servo1Objetivo = POS_VOZ_INICIAL_S1;
+    servo2Objetivo = POS_VOZ_INICIAL_S2;
+    movimientoAutomaticoServos = true;
+    moverNemaAPasos(POSICION_POST_HOMING_NEMA);
+  }
+  // Train 1 ("UNO"): Posiciona camara en objetivo ROJO (simultaneo)
+  else if (comando == "uno") {
+    registrarComandoVoz("UNO (Obj Rojo)");
+    servo1Objetivo = POS_OBJ_ROJO_S1;
+    servo2Objetivo = POS_OBJ_ROJO_S2;
+    movimientoAutomaticoServos = true;
+    moverNemaAPasos(POS_OBJ_ROJO_NEMA);
+  }
+  // Train 2 ("DOS"): Posiciona camara en objetivo VERDE (simultaneo)
+  else if (comando == "dos") {
+    registrarComandoVoz("DOS (Obj Verde)");
+    servo1Objetivo = POS_OBJ_VERDE_S1;
+    servo2Objetivo = POS_OBJ_VERDE_S2;
+    movimientoAutomaticoServos = true;
+    moverNemaAPasos(POS_OBJ_VERDE_NEMA);
+  }
+  // Train 3 ("MAS"): Extiende camara endoscopica hasta tope seguro de 5 cm
+  else if (comando == "mas" || comando == "más") {
+    registrarComandoVoz("MAS (Ext 5cm)");
+    if (tiempoAcumuladoCremalleraMs < (long)TIEMPO_CREMALLERA_5CM_MS) movimientoAutoServo3 = 1;
+  }
+  // Train 4 ("MENOS"): Retrae camara endoscopica hasta 0 cm
+  else if (comando == "menos") {
+    registrarComandoVoz("MENOS (Ret 0cm)");
+    if (tiempoAcumuladoCremalleraMs > 0) movimientoAutoServo3 = -1;
+  }
+  // Train 5 ("ON"): Enciende iluminacion auxiliar LED
+  else if (comando == "luzon" || comando == "on" || comando == "encendido") {
+    registrarComandoVoz("ON (Luz)");
+    encenderLuz();
+  }
+  // Train 6 ("OFF"): Apaga iluminacion auxiliar LED
+  else if (comando == "luzoff" || comando == "off" || comando == "apagado") {
+    registrarComandoVoz("OFF (Luz)");
+    apagarLuz();
+  }
+  // Recalibracion completa por comando
+  else if (comando == "homing") {
+    registrarComandoVoz("Homing");
+    movimientoAutomaticoServos = false;
+    homingCorrecto = realizarHoming();
+    if (homingCorrecto) { ejecutarPostHoming(); controlHabilitado = true; }
+    else controlHabilitado = false;
+  }
+}
+
+void imprimirEstado() {
+  if (servosEnMovimiento) return;
+  unsigned long ahora = millis();
+  if (ahora - ultimoMonitorMs < INTERVALO_MONITOR_MS) return;  // Telemetria cada 1 segundo
+  ultimoMonitorMs = ahora;
+
+  Serial.print("PS3: "); Serial.print(Ps3.isConnected() ? "CONECTADO" : "DESCONECTADO");
+  Serial.print(" | Usuario: "); Serial.print(usuarioActual + 1);
+  Serial.print(" | R1: "); Serial.print(botonR1 ? "LENTO" : "NORMAL");
+  Serial.print(" | Servo1: "); Serial.print(servo1Pos, 2);
+  Serial.print(" | Servo2: "); Serial.print(servo2Pos, 2);
+  Serial.print(" | NEMA: "); Serial.print(posicionNema); Serial.print("/"); Serial.print(POS_MAX);
+  Serial.print(" | Distancia: ");
+  if (sensorLaserOK && distanciaValida) { Serial.print(distanciaCM, 1); Serial.print(" cm"); }
+  else Serial.print("--");
+  Serial.print(" | Comando: "); Serial.println(ultimoComandoVoz);
+}
+
+// =========================================================================
+// 11. ARRANQUE DEL SISTEMA (SETUP) Y BUCLE PRINCIPAL (LOOP)
+// =========================================================================
+void setup() {
+  Serial.begin(115200);                                        // Comunicacion con ATmega328P y PC
+  Serial.setTimeout(100);
+
+  // Configurar pines del NEMA 17 y sensor HOME
+  pinMode(PIN_STEP, OUTPUT);
+  pinMode(PIN_DIR, OUTPUT);
+  pinMode(PIN_ENABLE, OUTPUT);
+  digitalWrite(PIN_STEP, LOW);
+  digitalWrite(PIN_DIR, LOW);
+  deshabilitarNema();
+  pinMode(PIN_HOME, INPUT_PULLDOWN);                           // Evita lecturas falsas en GPIO 12
+
+  iniciarTemporizadorNema();                                   // Arranca timer hardware de 50 us
+  reiniciarControlNemaJoystick();
+
+  // Configurar canales PWM de 50 Hz y 16 bits para servos
+  ledcSetup(CANAL_PWM_SERVO1, 50, 16);
+  ledcSetup(CANAL_PWM_SERVO2, 50, 16);
+  ledcSetup(CANAL_PWM_SERVO3, 50, 16);
+
+  // Recuperar ultimo angulo del Servo 1 y mantenerlo libre al encender (sin saltos)
+  memoriaServos.begin("brazo", false);
+  servo1Pos = memoriaServos.getFloat("s1", 90.0f);
+  servo1Objetivo = servo1Pos;
+  pinMode(PIN_SERVO1, OUTPUT);
+  digitalWrite(PIN_SERVO1, LOW);                               // Sin PWM hasta que usuario mueva
+
+  ledcAttachPin(PIN_SERVO2, CANAL_PWM_SERVO2);
+  ledcAttachPin(PIN_SERVO3, CANAL_PWM_SERVO3);
+  escribirServoSuave(CANAL_PWM_SERVO2, servo2Pos);
+  escribirPulsoServo3(SERVO3_STOP);
+
+  // Liberar GPIO 13 de funcion JTAG interna y arrancar luz apagada (HIGH)
+  gpio_reset_pin((gpio_num_t)PIN_LUZ);
+  pinMode(PIN_LUZ, OUTPUT);
+  digitalWrite(PIN_LUZ, HIGH);
+  pinMode(PIN_BUZZER, OUTPUT);
+  digitalWrite(PIN_BUZZER, LOW);
+
+  // Iniciar bus I2C a 400 kHz, pantalla OLED y sensor laser VL53L0X
+  Wire.begin(PIN_SDA, PIN_SCL);
+  Wire.setClock(400000);
+
+  pantallaOK = pantalla.begin(SSD1306_SWITCHCAPVCC, OLED_DIRECCION, false, false);
+  if (pantallaOK) {
+    pantalla.clearDisplay();
+    pantalla.setTextColor(SSD1306_WHITE);
+    pantalla.setTextSize(1);
+    pantalla.setCursor(0, 0); pantalla.println("BRAZO ROBOTICO");
+    pantalla.setCursor(0, 20); pantalla.println("Calibrando HOME...");
+    pantalla.display();
+  }
+
+  sensorLaserOK = sensorLaser.begin();
+  if (sensorLaserOK) sensorLaser.startRangeContinuous(100);    // Lectura continua cada 100 ms
+
+  // Iniciar Bluetooth para mando PS3
+  Ps3.attach(notify);
+  Ps3.attachOnConnect(onConnect);
+  Ps3.begin(PS3_MAC);
+  delay(500);
+
+  // Ejecutar rutina de calibracion inicial (Homing)
+  homingCorrecto = realizarHoming();
+  if (homingCorrecto) {
+    ejecutarPostHoming();
+    controlHabilitado = true;                                  // Habilita control total al finalizar
+  } else {
+    controlHabilitado = false;
+  }
+
+  pantallaPendiente = true;
+  actualizarPantallaOLED();
+  Serial.println("Sistema listo");
+}
+
+void loop() {
+  actualizarUsuarioSelect();                                   // 1. Revisa cambio de usuario (Select)
+  actualizarLuzJoystick();                                     // 2. Revisa boton luz (Triangulo)
+  procesarComandosSeriales();                                  // 3. Lee comandos de voz del ATmega328P
+  actualizarSensorLaser();                                     // 4. Mide distancia de seguridad
+  actualizarBuzzer();                                          // 5. Gestiona alarmas sonoras
+  actualizarNemaJoystick();                                    // 6. Controla velocidad/rampa NEMA 17
+  actualizarActuadorLineal();                                  // 7. Controla cremallera 5 cm (Servo 3)
+  actualizarObjetivosServosJoystick();                         // 8. Calcula angulos objetivo Servos 1 y 2
+  actualizarMovimientoServos();                                // 9. Envia pulsos suaves y guarda Flash
+  actualizarPantallaOLED();                                    // 10. Actualiza interfaz visual OLED
+  imprimirEstado();                                            // 11. Envia telemetria al Monitor Serial
+  yield();                                                     // Cede tiempo al watchdog y Bluetooth
+}

@@ -1,0 +1,592 @@
+# =========================================================================
+# 1. LIBRERIAS
+# =========================================================================
+import cv2                                     # Procesamiento de video e interfaz
+import numpy as np                             # Operaciones matriciales rapidas
+import time                                    # Control de tiempo y FPS
+import threading                               # Hilo paralelo para camara sin lag
+import sys                                     # Cierre seguro si falta camara
+
+
+# =========================================================================
+# 2. CAPTURA DE CAMARA EN HILO PARALELO
+# =========================================================================
+class CamaraHilo:
+    def __init__(self, ancho=1280, alto=720, fps=30):
+        self.ancho = ancho                     # Ancho HD
+        self.alto = alto                       # Alto HD
+        self.fps = fps                         # Cuadros por segundo
+        self.cap = None
+        self.frame = None
+        self.ret = False
+        self.activo = False
+        self.hilo = None
+        self.lock = threading.Lock()           # Evita lectura simultanea corrupta
+        self.conectar()
+
+    def conectar(self):
+        combinaciones = [
+            (0, cv2.CAP_DSHOW), (1, cv2.CAP_DSHOW), (2, cv2.CAP_DSHOW),
+            (0, cv2.CAP_MSMF),  (1, cv2.CAP_MSMF),  (2, cv2.CAP_MSMF)
+        ]
+        for idx, backend in combinaciones:
+            cap = cv2.VideoCapture(idx, backend)
+            if cap.isOpened():
+                cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'MJPG')) # Formato rapido MJPG
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.ancho)
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.alto)
+                cap.set(cv2.CAP_PROP_FPS, self.fps)
+                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1) # Cero retraso de buffer
+                ret, frame = cap.read()
+                if ret and frame is not None:
+                    self.cap = cap
+                    self.ret, self.frame = ret, frame
+                    print(f"[OK] Camara conectada en indice {idx}")
+                    return True
+                cap.release()
+        return False
+
+    def iniciar(self):
+        if self.cap is None:
+            return False
+        self.activo = True
+        self.hilo = threading.Thread(target=self._bucle_lectura, daemon=True) # Inicia hilo lector
+        self.hilo.start()
+        return True
+
+    def _bucle_lectura(self):
+        while self.activo:
+            if self.cap is not None and self.cap.isOpened():
+                ret, frame = self.cap.read()
+                if ret and frame is not None:
+                    with self.lock:
+                        self.ret = True
+                        self.frame = frame     # Guarda ultimo frame fresco
+                else:
+                    with self.lock:
+                        self.ret = False
+                    time.sleep(0.01)
+            else:
+                time.sleep(0.05)
+
+    def leer(self):
+        with self.lock:
+            if not self.ret or self.frame is None:
+                return False, None
+            return True, self.frame.copy()     # Devuelve copia limpia
+
+    def detener(self):
+        self.activo = False
+        if self.hilo is not None and self.hilo.is_alive():
+            self.hilo.join(timeout=1.0)
+        if self.cap is not None:
+            self.cap.release()                 # Libera camara USB
+
+
+# =========================================================================
+# 3. SISTEMA DE ENDOSCOPIA VIRTUAL E INTERFAZ HMI
+# =========================================================================
+class SistemaEndoscopia:
+    WIN_VIDEO = "Imagen Mejorada + Reticula"   # Ventana de camara
+    WIN_PANEL = "Panel de Ajustes - NBI / FICE" # Ventana de controles
+    PANEL_W, PANEL_H = 520, 685                # Tamano panel HMI
+    ANCHO_MAXIMO = 1280
+
+    # Metrologia y tolerancias de alineacion
+    DIAMETRO_CIRCULO_REAL_MM = 30.0            # Tamano real del objetivo (30 mm)
+    TOLERANCIA_MINIMA_MM = 2.0                 # Margen de error permitido (2 mm)
+    PORCENTAJE_ACEPTACION_MIN = 85.0           # Precision minima exigida (85%)
+
+    # Perfiles opticos precalibrados
+    PERFILES_CALIBRACION = {
+        "LUZ_BLANCA": {"Brillo": 100, "Contraste": 100, "Saturacion": 100, "Nitidez": 0,   "CLAHE Luz": 0},
+        "ROJO":       {"Brillo": 100, "Contraste": 120, "Saturacion": 115, "Nitidez": 90,  "CLAHE Luz": 14},
+        "AZUL":       {"Brillo": 105, "Contraste": 135, "Saturacion": 100, "Nitidez": 130, "CLAHE Luz": 18},
+        "VERDE":      {"Brillo": 105, "Contraste": 130, "Saturacion": 105, "Nitidez": 120, "CLAHE Luz": 16},
+        "AMARILLO":   {"Brillo": 100, "Contraste": 125, "Saturacion": 120, "Nitidez": 140, "CLAHE Luz": 12}
+    }
+
+    ETIQUETAS_MODO = {
+        "LUZ_BLANCA": "MODO: LUZ BLANCA (SIN DETECCION)",
+        "MULTI":      "MODO: DETECCION MULTIPLE SELECTIVA",
+        "ROJO":       "MODO: FICE MUCOSA / RELIEVE (600nm)",
+        "AZUL":       "MODO: NBI CAPILAR SUPERFICIAL (415nm)",
+        "VERDE":      "MODO: NBI VASCULAR PROFUNDO (540nm)",
+        "AMARILLO":   "MODO: i-SCAN CONTRASTE TEJIDO (570nm)"
+    }
+
+    SUBTITULOS_BOTON = {
+        "ROJO":     "FICE MUCOSA",
+        "AZUL":     "NBI 415nm",
+        "VERDE":    "NBI 540nm",
+        "AMARILLO": "i-SCAN 570nm"
+    }
+
+    AREAS_SLIDERS = {
+        "Brillo":     (40, 85,  480, 115),
+        "Contraste":  (40, 150, 480, 180),
+        "Saturacion": (40, 215, 480, 245),
+        "Nitidez":    (40, 280, 480, 310),
+        "CLAHE Luz":  (40, 345, 480, 375),
+        "Zoom":       (40, 410, 480, 440)
+    }
+
+    BOTONES_UI = {
+        "ROJO":     (40,  510, 250, 570),
+        "AZUL":     (270, 510, 480, 570),
+        "VERDE":    (40,  585, 250, 645),
+        "AMARILLO": (270, 585, 480, 645)
+    }
+
+    BOTON_RESET = (330, 20, 480, 50)
+
+    # Rangos HSV para detectar cada color
+    RANGOS_COLOR = {
+        "ROJO": (
+            (np.array((0, 75, 50), dtype=np.uint8), np.array((12, 255, 255), dtype=np.uint8)),
+            (np.array((168, 75, 50), dtype=np.uint8), np.array((180, 255, 255), dtype=np.uint8))
+        ),
+        "AZUL": (
+            (np.array((95, 80, 50), dtype=np.uint8), np.array((135, 255, 255), dtype=np.uint8)),
+        ),
+        "VERDE": (
+            (np.array((40, 65, 50), dtype=np.uint8), np.array((90, 255, 255), dtype=np.uint8)),
+        ),
+        "AMARILLO": (
+            (np.array((18, 80, 70), dtype=np.uint8), np.array((38, 255, 255), dtype=np.uint8)),
+        )
+    }
+
+    COLORES_BGR = {
+        "ROJO":     (50, 50, 235),
+        "AZUL":     (235, 140, 30),
+        "VERDE":    (50, 205, 80),
+        "AMARILLO": (20, 210, 240)
+    }
+
+    def __init__(self):
+        self.camara = CamaraHilo(1280, 720, 30)
+        if not self.camara.iniciar():
+            print("[ERROR] No se encontro ninguna camara USB.")
+            sys.exit(1)
+
+        self.parametros = {
+            "Brillo":     (100, 0,   200, 100),
+            "Contraste":  (100, 0,   200, 100),
+            "Saturacion": (100, 0,   200, 100),
+            "Nitidez":    (0,   0,   300, 0),
+            "CLAHE Luz":  (0,   0,   30,  0),
+            "Zoom":       (100, 100, 400, 100)
+        }
+        self.estado_colores = {"ROJO": False, "AZUL": False, "VERDE": False, "AMARILLO": False}
+        self.modo_activo = "LUZ_BLANCA"
+        self.slider_activo = None
+        self.arrastrando = False
+        self.panel_actualizado = True
+
+        self.clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))       # Ecualizador sombras
+        self.KERNEL_MORF = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)) # Filtro ruido
+        self.KERNEL_EROSION = np.ones((15, 15), np.uint8)                      # Aisla cruz central
+
+        self.tiempo_anterior = time.perf_counter()
+        self.fps_suavizado = 30.0
+        self.frames_validos_seguidos = 0       # Filtro anti-parpadeo
+
+    # =========================================================================
+    # 4. EVENTOS DEL MOUSE Y SLIDERS
+    # =========================================================================
+    def aplicar_perfil_automatico(self, nombre_modo):
+        self.modo_activo = nombre_modo
+        perfil = self.PERFILES_CALIBRACION[nombre_modo]
+        for param, valor_optimo in perfil.items():
+            _, vmin, vmax, vdef = self.parametros[param]
+            self.parametros[param] = (valor_optimo, vmin, vmax, vdef)
+        self.panel_actualizado = True
+
+    def reiniciar_todo(self):
+        for c in self.estado_colores:
+            self.estado_colores[c] = False     # Apaga botones de color
+        _, vmin_z, vmax_z, vdef_z = self.parametros["Zoom"]
+        self.parametros["Zoom"] = (vdef_z, vmin_z, vmax_z, vdef_z) # Resetea Zoom
+        self.aplicar_perfil_automatico("LUZ_BLANCA")
+
+    def actualizar_slider(self, nombre, mouse_x):
+        x1, _, x2, _ = self.AREAS_SLIDERS[nombre]
+        if x2 == x1:
+            return
+        val_actual, vmin, vmax, vdef = self.parametros[nombre]
+        proporcion = np.clip((mouse_x - x1) / (x2 - x1), 0.0, 1.0)
+        nuevo_val = int(vmin + proporcion * (vmax - vmin))
+        if nuevo_val != val_actual:
+            self.parametros[nombre] = (nuevo_val, vmin, vmax, vdef)
+            self.panel_actualizado = True
+
+    def manejar_mouse(self, event, x, y, flags, param):
+        if event == cv2.EVENT_LBUTTONDOWN:
+            self.arrastrando = True
+            rx1, ry1, rx2, ry2 = self.BOTON_RESET
+            if rx1 <= x <= rx2 and ry1 <= y <= ry2:
+                self.reiniciar_todo()
+                return
+
+            for nombre, (x1, y1, x2, y2) in self.AREAS_SLIDERS.items():
+                if (x1 - 10) <= x <= (x2 + 10) and (y1 - 10) <= y <= (y2 + 10):
+                    self.slider_activo = nombre
+                    self.actualizar_slider(nombre, x)
+                    return
+
+            for color, (x1, y1, x2, y2) in self.BOTONES_UI.items():
+                if x1 <= x <= x2 and y1 <= y <= y2:
+                    self.estado_colores[color] = not self.estado_colores[color] # Alterna boton
+                    activos = [c for c, est in self.estado_colores.items() if est]
+                    if len(activos) == 0:
+                        self.aplicar_perfil_automatico("LUZ_BLANCA")
+                    elif len(activos) == 1:
+                        self.aplicar_perfil_automatico(activos[0])
+                    else:
+                        self.modo_activo = "MULTI"     # Varios colores activos
+                    self.panel_actualizado = True
+                    return
+
+        elif event == cv2.EVENT_MOUSEMOVE and self.arrastrando and self.slider_activo:
+            self.actualizar_slider(self.slider_activo, x)
+
+        elif event == cv2.EVENT_LBUTTONUP:
+            self.arrastrando = False
+            self.slider_activo = None
+
+    # =========================================================================
+    # 5. PROCESAMIENTO DE IMAGEN Y CROMOENDOSCOPIA VIRTUAL (NBI / FICE)
+    # =========================================================================
+    def aplicar_cromoendoscopia(self, img_bgr, modo):
+        if modo == "LUZ_BLANCA":
+            return img_bgr
+
+        B, G, R = cv2.split(img_bgr)                   # Separa canales Azul, Verde y Rojo
+        if modo == "AZUL":                             # Filtro NBI 415nm (capilares)
+            nuevo_B = B
+            nuevo_G = cv2.addWeighted(B, 0.7, G, 0.3, 0)
+            nuevo_R = cv2.addWeighted(G, 0.45, B, 0.15, 0)
+            return cv2.merge((nuevo_B, nuevo_G, nuevo_R))
+        elif modo == "VERDE":                          # Filtro NBI 540nm (vasos profundos)
+            nuevo_B = cv2.addWeighted(G, 0.65, B, 0.25, 0)
+            nuevo_G = G
+            nuevo_R = cv2.multiply(G, 0.25)
+            return cv2.merge((nuevo_B, nuevo_G, nuevo_R))
+        elif modo == "ROJO":                           # Filtro FICE 600nm (mucosa)
+            nuevo_B = cv2.multiply(B, 0.4)
+            nuevo_G = cv2.addWeighted(G, 0.7, R, 0.2, 0)
+            nuevo_R = cv2.convertScaleAbs(R, alpha=1.15, beta=5)
+            return cv2.merge((nuevo_B, nuevo_G, nuevo_R))
+        elif modo == "AMARILLO":                       # Filtro i-SCAN 570nm (contraste)
+            nuevo_B = cv2.multiply(B, 0.3)
+            nuevo_G = cv2.addWeighted(G, 0.85, R, 0.15, 0)
+            nuevo_R = cv2.addWeighted(R, 0.85, G, 0.15, 0)
+            return cv2.merge((nuevo_B, nuevo_G, nuevo_R))
+        return img_bgr
+
+    def procesar_frame(self, original):
+        alto, ancho = original.shape[:2]
+        if ancho > self.ANCHO_MAXIMO:
+            escala = self.ANCHO_MAXIMO / ancho
+            imagen = cv2.resize(original, (self.ANCHO_MAXIMO, int(alto * escala)), interpolation=cv2.INTER_AREA)
+        else:
+            imagen = original
+
+        # Zoom digital centrado
+        zoom = self.parametros["Zoom"][0]
+        factor_zoom = zoom / 100.0
+        if zoom > 100 and factor_zoom > 0:
+            h_img, w_img = imagen.shape[:2]
+            nuevo_w = max(1, int(w_img / factor_zoom))
+            nuevo_h = max(1, int(h_img / factor_zoom))
+            x1 = max(0, (w_img - nuevo_w) // 2)
+            y1 = max(0, (h_img - nuevo_h) // 2)
+            recorte = imagen[y1:y1 + nuevo_h, x1:x1 + nuevo_w]
+            if recorte.size > 0:
+                imagen = cv2.resize(recorte, (w_img, h_img), interpolation=cv2.INTER_LINEAR)
+
+        # Extrae HSV puro antes de alterar colores con filtros medicos
+        imagen_suave = cv2.medianBlur(imagen, 3)       # Quita ruido puntual
+        hsv_deteccion = cv2.cvtColor(imagen_suave, cv2.COLOR_BGR2HSV)
+
+        # Balance de blancos automatico (Gray World)
+        b, g, r = cv2.split(imagen_suave)
+        avg_b, avg_g, avg_r = np.mean(b), np.mean(g), np.mean(r)
+        avg_gray = (avg_b + avg_g + avg_r) / 3.0
+        if avg_b > 0 and avg_g > 0 and avg_r > 0:
+            b = np.clip(b * (avg_gray / avg_b), 0, 255).astype(np.uint8)
+            g = np.clip(g * (avg_gray / avg_g), 0, 255).astype(np.uint8)
+            r = np.clip(r * (avg_gray / avg_r), 0, 255).astype(np.uint8)
+            imagen = cv2.merge((b, g, r))
+        else:
+            imagen = imagen_suave
+
+        # Aplica filtro optico y ajustes de sliders
+        imagen = self.aplicar_cromoendoscopia(imagen, self.modo_activo)
+        brillo          = self.parametros["Brillo"][0]
+        contraste       = self.parametros["Contraste"][0]
+        saturacion      = self.parametros["Saturacion"][0]
+        nitidez         = self.parametros["Nitidez"][0]
+        contraste_local = self.parametros["CLAHE Luz"][0]
+
+        if brillo != 100 or contraste != 100:
+            imagen = cv2.convertScaleAbs(imagen, alpha=contraste / 100.0, beta=brillo - 100)
+
+        if contraste_local > 0:                        # Realce local de sombras (CLAHE)
+            lab = cv2.cvtColor(imagen, cv2.COLOR_BGR2LAB)
+            L, A, B = cv2.split(lab)
+            self.clahe.setClipLimit(max(0.5, contraste_local / 10.0))
+            L = self.clahe.apply(L)
+            imagen = cv2.cvtColor(cv2.merge((L, A, B)), cv2.COLOR_LAB2BGR)
+
+        if saturacion != 100:
+            hsv_temp = cv2.cvtColor(imagen, cv2.COLOR_BGR2HSV)
+            hsv_temp[:, :, 1] = np.clip(
+                hsv_temp[:, :, 1].astype(np.float32) * (saturacion / 100.0), 0, 255
+            ).astype(np.uint8)
+            imagen = cv2.cvtColor(hsv_temp, cv2.COLOR_HSV2BGR)
+
+        if nitidez > 0:                                # Enfoque de bordes (Unsharp Mask)
+            intensidad = nitidez / 100.0
+            suavizada = cv2.GaussianBlur(imagen, (0, 0), sigmaX=1.2)
+            imagen = cv2.addWeighted(imagen, 1.0 + intensidad, suavizada, -intensidad, 0)
+
+        return imagen, hsv_deteccion, factor_zoom
+
+    # =========================================================================
+    # 6. DETECCION DE COLORES, CRUZ CENTRAL Y PANEL HMI
+    # =========================================================================
+    def detectar_y_dibujar(self, imagen, hsv_deteccion, factor_zoom):
+        alto, ancho = imagen.shape[:2]
+        cx, cy = ancho // 2, alto // 2                 # Centro de pantalla
+
+        # Escala calibrada a 10 cm para circulo real de 30 mm
+        radio_exterior = max(1, int(ancho * 0.096 * factor_zoom))
+        radio_interior = max(1, int(ancho * 0.048 * factor_zoom))
+        px_por_mm = max(1e-6, (radio_exterior * 2.0) / self.DIAMETRO_CIRCULO_REAL_MM)
+        TOLERANCIA_CRUZ_PX = max(5, int(round(self.TOLERANCIA_MINIMA_MM * px_por_mm)))
+
+        cruz_centrada = False
+        distancia_10cm_ok = False
+        precision_pct = 0.0
+        color_detectado = None
+        mejor_objetivo = None
+        menor_distancia = float('inf')
+
+        colores_activos = [c for c, est in self.estado_colores.items() if est]
+        objetivos_detectados = []
+
+        for nombre_color in colores_activos:
+            mascara_color = np.zeros((alto, ancho), dtype=np.uint8)
+            for (bajo, alto_rango) in self.RANGOS_COLOR[nombre_color]:
+                mascara = cv2.inRange(hsv_deteccion, bajo, alto_rango)
+                mascara_color = cv2.bitwise_or(mascara_color, mascara)
+
+            mascara_color = cv2.morphologyEx(mascara_color, cv2.MORPH_OPEN, self.KERNEL_MORF)
+            contornos, _ = cv2.findContours(mascara_color, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+            for contorno in contornos:
+                area = cv2.contourArea(contorno)
+                if area > 600:                         # Ignora manchas pequenas
+                    (_, _), radio_obj = cv2.minEnclosingCircle(contorno)
+                    x, y, w, h = cv2.boundingRect(contorno)
+                    if w <= 0 or h <= 0:
+                        continue
+
+                    # Aisla la cruz blanca interna del circulo
+                    recorte_color = mascara_color[y:y + h, x:x + w]
+                    mascara_circulo = np.zeros((h, w), dtype=np.uint8)
+                    cv2.drawContours(mascara_circulo, [contorno], -1, 255, -1, offset=(-x, -y))
+                    mascara_cruz = cv2.subtract(mascara_circulo, recorte_color)
+                    mascara_erosionada = cv2.erode(mascara_circulo, self.KERNEL_EROSION)
+                    mascara_cruz = cv2.bitwise_and(mascara_cruz, mascara_erosionada)
+
+                    M_cruz = cv2.moments(mascara_cruz) # Calcula centroide de la cruz
+                    if M_cruz["m00"] > 25:
+                        target_x = int(M_cruz["m10"] / M_cruz["m00"]) + x
+                        target_y = int(M_cruz["m01"] / M_cruz["m00"]) + y
+                    else:
+                        M_circ = cv2.moments(contorno)
+                        if M_circ["m00"] == 0:
+                            continue
+                        target_x = int(M_circ["m10"] / M_circ["m00"])
+                        target_y = int(M_circ["m01"] / M_circ["m00"])
+
+                    distancia = np.hypot(target_x - cx, target_y - cy) # Error al centro (px)
+                    objetivos_detectados.append((nombre_color, contorno, target_x, target_y, distancia, radio_obj))
+
+                    if distancia < menor_distancia:    # Elige objetivo mas cercano al centro
+                        menor_distancia = distancia
+                        color_detectado = nombre_color
+                        mejor_objetivo = (contorno, target_x, target_y, distancia, radio_obj)
+
+        for nombre_c, cont, tx_i, ty_i, dist_i, rad_i in objetivos_detectados:
+            color_bgr = self.COLORES_BGR[nombre_c]
+            grosor = 3 if (nombre_c == self.modo_activo) else 1
+            cv2.drawContours(imagen, [cont], -1, color_bgr, grosor, cv2.LINE_AA)
+            cv2.circle(imagen, (tx_i, ty_i), 4, color_bgr, -1, cv2.LINE_AA)
+            cv2.putText(imagen, nombre_c, (tx_i - 25, ty_i - int(rad_i) - 8),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.50, color_bgr, 2, cv2.LINE_AA)
+
+        # Valida tolerancia <= 2 mm y distancia ~10 cm
+        if mejor_objetivo is not None:
+            contorno, tx, ty, dist, radio_obj = mejor_objetivo
+            error_mm = dist / px_por_mm
+            precision_pct = float(np.clip(
+                100.0 - (error_mm / self.TOLERANCIA_MINIMA_MM) * (100.0 - self.PORCENTAJE_ACEPTACION_MIN),
+                0.0, 100.0
+            ))
+            if error_mm <= self.TOLERANCIA_MINIMA_MM and precision_pct >= self.PORCENTAJE_ACEPTACION_MIN:
+                cruz_centrada = True
+            if abs(radio_obj - radio_exterior) <= (radio_exterior * 0.25):
+                distancia_10cm_ok = True
+
+        # Confirmacion estable tras 3 frames seguidos validos
+        if cruz_centrada and distancia_10cm_ok:
+            self.frames_validos_seguidos = min(5, self.frames_validos_seguidos + 1)
+        else:
+            self.frames_validos_seguidos = max(0, self.frames_validos_seguidos - 1)
+
+        posicion_optima = self.frames_validos_seguidos >= 3
+        color_reticula_int = (0, 255, 0) if posicion_optima else (0, 0, 255)
+        color_reticula_ext = (0, 255, 0) if posicion_optima else (0, 255, 255)
+
+        cv2.circle(imagen, (cx, cy), radio_exterior, color_reticula_ext, 2, cv2.LINE_AA)
+        cv2.circle(imagen, (cx, cy), radio_interior, color_reticula_int, 2, cv2.LINE_AA)
+        cv2.circle(imagen, (cx, cy), TOLERANCIA_CRUZ_PX, (255, 255, 255), 1, cv2.LINE_AA)
+        cv2.line(imagen, (cx - 12, cy), (cx + 12, cy), (255, 255, 255), 2, cv2.LINE_AA)
+        cv2.line(imagen, (cx, cy - 12), (cx, cy + 12), (255, 255, 255), 2, cv2.LINE_AA)
+        cv2.circle(imagen, (cx, cy), 2, (0, 0, 255), -1, cv2.LINE_AA)
+
+        if posicion_optima:                            # Cartel de confirmacion en pantalla
+            box_w, box_h = 285, 62
+            bx1, by1 = ancho - box_w - 20, 20
+            bx2, by2 = ancho - 20, 20 + box_h
+            cv2.rectangle(imagen, (bx1, by1), (bx2, by2), (20, 110, 40), -1)
+            cv2.rectangle(imagen, (bx1, by1), (bx2, by2), (0, 255, 110), 2)
+            cv2.circle(imagen, (bx1 + 22, by1 + 31), 8, (0, 255, 110), -1, cv2.LINE_AA)
+            cv2.putText(imagen, "CAMARA POSICIONADA", (bx1 + 40, by1 + 28),
+                        cv2.FONT_HERSHEY_DUPLEX, 0.56, (255, 255, 255), 1, cv2.LINE_AA)
+            cv2.putText(imagen, f"{color_detectado} | PRECISION: {precision_pct:.1f}%", (bx1 + 40, by1 + 49),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.42, (190, 255, 205), 1, cv2.LINE_AA)
+
+        tiempo_actual = time.perf_counter()
+        diferencia = tiempo_actual - self.tiempo_anterior
+        if diferencia > 0:
+            self.fps_suavizado = (self.fps_suavizado * 0.9) + ((1.0 / diferencia) * 0.1)
+            self.tiempo_anterior = tiempo_actual
+
+        cv2.putText(imagen, f"FPS: {self.fps_suavizado:.1f}", (20, 30),
+                    cv2.FONT_HERSHEY_DUPLEX, 0.65, (0, 255, 0), 1, cv2.LINE_AA)
+        cv2.putText(imagen, self.ETIQUETAS_MODO[self.modo_activo], (20, 58),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 220, 255), 1, cv2.LINE_AA)
+        return imagen
+
+    def renderizar_panel_hmi(self):
+        panel = np.full((self.PANEL_H, self.PANEL_W, 3), (30, 32, 36), dtype=np.uint8)
+        cv2.rectangle(panel, (0, 0), (self.PANEL_W, 65), (22, 24, 28), -1)
+        cv2.line(panel, (0, 65), (self.PANEL_W, 65), (60, 65, 75), 2)
+        cv2.putText(panel, "CONTROL DE VISION - CMI", (35, 42),
+                    cv2.FONT_HERSHEY_DUPLEX, 0.62, (240, 240, 240), 1, cv2.LINE_AA)
+
+        rx1, ry1, rx2, ry2 = self.BOTON_RESET
+        cv2.rectangle(panel, (rx1, ry1), (rx2, ry2), (55, 60, 70), -1)
+        cv2.rectangle(panel, (rx1, ry1), (rx2, ry2), (120, 130, 145), 1)
+        cv2.putText(panel, "LUZ BLANCA", (rx1 + 22, ry1 + 20),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (230, 230, 230), 1, cv2.LINE_AA)
+
+        for nombre, (x1, y1, x2, y2) in self.AREAS_SLIDERS.items():
+            val, vmin, vmax, _ = self.parametros[nombre]
+            cy_bar = (y1 + y2) // 2
+            cv2.putText(panel, nombre.upper(), (x1, y1 - 8),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.52, (200, 205, 215), 1, cv2.LINE_AA)
+            cv2.putText(panel, f"{val}", (x2 - 40, y1 - 8),
+                        cv2.FONT_HERSHEY_DUPLEX, 0.55, (0, 220, 255), 1, cv2.LINE_AA)
+            cv2.line(panel, (x1, cy_bar), (x2, cy_bar), (60, 65, 75), 6, cv2.LINE_AA)
+
+            rango = max(1, vmax - vmin)
+            proporcion = (val - vmin) / rango
+            pos_x = int(x1 + proporcion * (x2 - x1))
+            cv2.line(panel, (x1, cy_bar), (pos_x, cy_bar), (0, 190, 255), 6, cv2.LINE_AA)
+            cv2.circle(panel, (pos_x, cy_bar), 9, (255, 255, 255), -1, cv2.LINE_AA)
+            cv2.circle(panel, (pos_x, cy_bar), 9, (0, 150, 220), 2, cv2.LINE_AA)
+
+        cv2.line(panel, (35, 460), (self.PANEL_W - 35, 460), (60, 65, 75), 1)
+        cv2.putText(panel, "FILTRO OPTICO VIRTUAL (AUTOCALIBRACION)", (40, 490),
+                    cv2.FONT_HERSHEY_DUPLEX, 0.52, (230, 230, 230), 1, cv2.LINE_AA)
+
+        for nombre, (x1, y1, x2, y2) in self.BOTONES_UI.items():
+            activo = self.estado_colores[nombre]
+            color_bgr = self.COLORES_BGR[nombre]
+            subtitulo = self.SUBTITULOS_BOTON[nombre]
+            if activo:
+                cv2.rectangle(panel, (x1 + 3, y1 + 3), (x2 + 3, y2 + 3), (15, 15, 15), -1)
+                cv2.rectangle(panel, (x1, y1), (x2, y2), color_bgr, -1)
+                cv2.rectangle(panel, (x1, y1), (x2, y2), (255, 255, 255), 2)
+                txt_color = (20, 20, 20) if nombre == "AMARILLO" else (255, 255, 255)
+                estado_str = f"ACTIVO - {subtitulo}"
+                led_color = (255, 255, 255)
+            else:
+                color_oscuro = tuple(int(c * 0.22) for c in color_bgr)
+                cv2.rectangle(panel, (x1, y1), (x2, y2), color_oscuro, -1)
+                cv2.rectangle(panel, (x1, y1), (x2, y2), (80, 85, 95), 1)
+                txt_color = (150, 155, 165)
+                estado_str = subtitulo
+                led_color = (70, 75, 80)
+
+            cv2.circle(panel, (x1 + 20, (y1 + y2) // 2), 6, led_color, -1, cv2.LINE_AA)
+            cv2.putText(panel, nombre, (x1 + 36, y1 + 27),
+                        cv2.FONT_HERSHEY_DUPLEX, 0.58, txt_color, 1, cv2.LINE_AA)
+            cv2.putText(panel, estado_str, (x1 + 36, y1 + 48),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.40, txt_color, 1, cv2.LINE_AA)
+        return panel
+
+    # =========================================================================
+    # 7. BUCLE PRINCIPAL DE EJECUCION Y ATAJOS DE TECLADO
+    # =========================================================================
+    def ejecutar(self):
+        cv2.namedWindow(self.WIN_VIDEO, cv2.WINDOW_NORMAL)
+        cv2.namedWindow(self.WIN_PANEL, cv2.WINDOW_NORMAL)
+        cv2.resizeWindow(self.WIN_PANEL, self.PANEL_W, self.PANEL_H)
+        cv2.imshow(self.WIN_PANEL, self.renderizar_panel_hmi())
+        cv2.waitKey(1)
+        cv2.setMouseCallback(self.WIN_PANEL, self.manejar_mouse)
+
+        try:
+            while True:
+                ret, original = self.camara.leer()
+                if not ret or original is None:
+                    time.sleep(0.01)
+                    continue
+
+                imagen, hsv_deteccion, factor_zoom = self.procesar_frame(original)
+                imagen_final = self.detectar_y_dibujar(imagen, hsv_deteccion, factor_zoom)
+
+                if self.panel_actualizado:             # Solo redibuja panel si cambio
+                    cv2.imshow(self.WIN_PANEL, self.renderizar_panel_hmi())
+                    self.panel_actualizado = False
+
+                cv2.imshow(self.WIN_VIDEO, imagen_final)
+
+                tecla = cv2.waitKey(1) & 0xFF
+                if tecla == 27:                        # ESC: salir
+                    break
+                elif tecla in (ord('r'), ord('R')):    # R: reiniciar luz blanca
+                    self.reiniciar_todo()
+                elif tecla in (ord('s'), ord('S')):    # S: guardar captura PNG
+                    nombre_archivo = f"endoscopio_{self.modo_activo}_{int(time.time())}.png"
+                    cv2.imwrite(nombre_archivo, imagen_final)
+                    print(f"Captura guardada: {nombre_archivo}")
+
+                if (cv2.getWindowProperty(self.WIN_VIDEO, cv2.WND_PROP_VISIBLE) < 1 or
+                        cv2.getWindowProperty(self.WIN_PANEL, cv2.WND_PROP_VISIBLE) < 1):
+                    break
+        finally:
+            self.camara.detener()
+            cv2.destroyAllWindows()
+
+
+if __name__ == "__main__":
+    app = SistemaEndoscopia()
+    app.ejecutar()
